@@ -14,6 +14,7 @@ import '../services/anichin_api_service.dart';
 import '../services/dracinsi_api_service.dart';
 import '../services/drakorkita_api_service.dart';
 import '../services/sorastream_api_service.dart';
+import '../services/idlix_api_service.dart';
 import '../services/app_language_service.dart';
 import '../services/app_content_filter_service.dart';
 import '../services/search_history_service.dart';
@@ -44,6 +45,7 @@ class _SearchScreenState extends State<SearchScreen> {
   final DracinSiApiService _dracinsiApi = DracinSiApiService();
   final DrakorkitaApiService _drakorkitaApi = DrakorkitaApiService();
   final SorastreamApiService _sorastreamApi = SorastreamApiService();
+  final IdlixApiService _idlixApi = IdlixApiService();
 
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _inputFocusNode = FocusNode();
@@ -297,6 +299,12 @@ class _SearchScreenState extends State<SearchScreen> {
           peopleFuture,
         ]);
         combined.addAll(results[0] as List<dynamic>);
+      } else if (_selectedProvider == 'idlix') {
+        final results = await Future.wait([
+          _idlixApi.search(query).catchError((_) => <Map<String, dynamic>>[]),
+          peopleFuture,
+        ]);
+        combined.addAll(results[0] as List<dynamic>);
       } else if (_selectedProvider == 'tmdb') {
         final results = await Future.wait([
           _tmdbApi.search(query).catchError((_) => <Map<String, dynamic>>[]),
@@ -314,6 +322,7 @@ class _SearchScreenState extends State<SearchScreen> {
           _anichinApi.search(query).catchError((e) => <Map<String, dynamic>>[]),
           _drakorkitaApi.search(query).catchError((e) => <Map<String, dynamic>>[]),
           _dracinsiApi.search(query).catchError((e) => <Map<String, dynamic>>[]),
+          _idlixApi.search(query).catchError((e) => <Map<String, dynamic>>[]),
           _fourkApi.search(query).catchError((e) => <Map<String, dynamic>>[]),
           _dramachiApi.search(query).catchError((e) => <Map<String, dynamic>>[]),
           _api.search(query: query).catchError((e) => <String, dynamic>{'items': [], 'list': []}),
@@ -328,9 +337,10 @@ class _SearchScreenState extends State<SearchScreen> {
         final aniList = results[5] as List<dynamic>;
         final dkList = results[6] as List<dynamic>;
         final drcList = results[7] as List<dynamic>;
-        final fourkList = results[8] as List<dynamic>;
-        final dramachiList = results[9] as List<dynamic>;
-        final mbRes = results[10] is Map ? (results[10] as Map) : null;
+        final idlixList = results[8] as List<dynamic>;
+        final fourkList = results[9] as List<dynamic>;
+        final dramachiList = results[10] as List<dynamic>;
+        final mbRes = results[11] is Map ? (results[11] as Map) : null;
         final mbList = ((mbRes?['items'] ?? mbRes?['list']) as List<dynamic>?) ?? [];
         for (final item in mbList) {
           if (item is Map) {
@@ -339,7 +349,7 @@ class _SearchScreenState extends State<SearchScreen> {
         }
 
         // Interleave results across providers to provide the richest mix
-        final lists = [tmdbList, pfList, jfList, samList, otkList, aniList, dkList, drcList, fourkList, dramachiList, mbList];
+        final lists = [tmdbList, pfList, jfList, idlixList, samList, otkList, aniList, dkList, drcList, fourkList, dramachiList, mbList];
         final maxLen = lists.map((l) => l.length).reduce((a, b) => a > b ? a : b);
         for (int i = 0; i < maxLen; i++) {
           for (final l in lists) {
@@ -814,6 +824,8 @@ class _SearchScreenState extends State<SearchScreen> {
         return (Colors.purple.shade900, Colors.purpleAccent, Icons.favorite_rounded, "DrakorKita (Drakor)");
       case 'sorastream':
         return (Colors.deepPurple.shade900, Colors.cyanAccent, Icons.cloud_download_rounded, "SoraStream (Multi)");
+      case 'idlix':
+        return (const Color(0xFF1B3B2B), Colors.tealAccent, Icons.play_circle_fill_rounded, "Idlix (Indo Sub)");
       case '4khdhub':
         return (Colors.cyan.shade900, Colors.cyanAccent, Icons.hd_outlined, "4KHDHub (4K UHD)");
       case 'tmdb':
@@ -838,6 +850,7 @@ class _SearchScreenState extends State<SearchScreen> {
     if (subjectId.startsWith('dracinsi_')) return 'dracinsi';
     if (subjectId.startsWith('drakorkita_')) return 'drakorkita';
     if (subjectId.startsWith('sorastream_')) return 'sorastream';
+    if (subjectId.startsWith('idlix_')) return 'idlix';
     if (subjectId.startsWith('tmdb_')) return 'tmdb';
     if (subjectId.startsWith('dramachi_') || subjectId.contains('::')) return 'dramachi';
     if (subjectId.startsWith('/') || subjectId.contains('-movie-') || subjectId.contains('-series-')) return '4khdhub';
@@ -1021,6 +1034,8 @@ class _SearchScreenState extends State<SearchScreen> {
                   _buildProviderChip('drakorkita', "DrakorKita (Drakor)", isTv),
                   const SizedBox(width: 10),
                   _buildProviderChip('sorastream', "SoraStream (Multi)", isTv),
+                  const SizedBox(width: 10),
+                  _buildProviderChip('idlix', "Idlix (Indo Sub)", isTv),
                   const SizedBox(width: 10),
                   _buildProviderChip('tmdb', "TMDB", isTv),
                   const SizedBox(width: 10),

@@ -15,6 +15,7 @@ class AppSourceService {
   static const String SOURCE_DRACINSI = "dracinsi";
   static const String SOURCE_DRAKORKITA = "drakorkita";
   static const String SOURCE_SORASTREAM = "sorastream";
+  static const String SOURCE_IDLIX = "idlix";
 
   static const List<String> allSources = [
     SOURCE_MOVIEBOX,
@@ -28,6 +29,7 @@ class AppSourceService {
     SOURCE_DRACINSI,
     SOURCE_DRAKORKITA,
     SOURCE_SORASTREAM,
+    SOURCE_IDLIX,
   ];
 
   static final ValueNotifier<String> currentSource =
@@ -59,4 +61,5 @@ class AppSourceService {
   static bool get isDracinSi => currentSource.value == SOURCE_DRACINSI;
   static bool get isDrakorKita => currentSource.value == SOURCE_DRAKORKITA;
   static bool get isSoraStream => currentSource.value == SOURCE_SORASTREAM;
+  static bool get isIdlix => currentSource.value == SOURCE_IDLIX;
 }

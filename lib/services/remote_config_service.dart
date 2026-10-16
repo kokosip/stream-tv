@@ -9,6 +9,7 @@ class RemoteConfigService {
 
   // Remote Config Cloud Keys
   static const String keyFourKHdHubBaseUrl = 'fourkhdhub_base_url';
+  static const String keyIdlixBaseUrl = 'idlix_base_url';
   static const String keyPusatfilmBaseUrl = 'pusatfilm_base_url';
   static const String keyJuraganfilmBaseUrl = 'juraganfilm_base_url';
   static const String keySamehadakuBaseUrl = 'samehadaku_base_url';
@@ -25,6 +26,7 @@ class RemoteConfigService {
 
   // SharedPreferences Local Storage Keys
   static const String _prefFourKHdHub = 'rc_local_fourkhdhub_base_url';
+  static const String _prefIdlix = 'rc_local_idlix_base_url';
   static const String _prefPusatfilm = 'rc_local_pusatfilm_base_url';
   static const String _prefJuraganfilm = 'rc_local_juraganfilm_base_url';
   static const String _prefSamehadaku = 'rc_local_samehadaku_base_url';
@@ -41,6 +43,7 @@ class RemoteConfigService {
 
   // Hardcoded default fallbacks
   static const String defaultFourKHdHubBaseUrl = 'https://4khdhub.one/';
+  static const String defaultIdlixBaseUrl = 'https://z2.idlixku.com/';
   static const String defaultPusatfilmBaseUrl = 'https://v5.pusatfilm21info.com/';
   static const String defaultJuraganfilmBaseUrl = 'https://tv50.juragan.film/';
   static const String defaultSamehadakuBaseUrl = 'https://v2.samehadaku.how/';
@@ -73,6 +76,7 @@ class RemoteConfigService {
 
   // In-memory active configurations loaded from SharedPreferences or defaults
   String? _activeFourKHdHubBaseUrl;
+  String? _activeIdlixBaseUrl;
   String? _activePusatfilmBaseUrl;
   String? _activeJuraganfilmBaseUrl;
   String? _activeSamehadakuBaseUrl;
@@ -95,6 +99,7 @@ class RemoteConfigService {
   /// Map of default values for Firebase Remote Config
   static Map<String, dynamic> get _defaults => {
         keyFourKHdHubBaseUrl: defaultFourKHdHubBaseUrl,
+        keyIdlixBaseUrl: defaultIdlixBaseUrl,
         keyPusatfilmBaseUrl: defaultPusatfilmBaseUrl,
         keyJuraganfilmBaseUrl: defaultJuraganfilmBaseUrl,
         keySamehadakuBaseUrl: defaultSamehadakuBaseUrl,
@@ -136,6 +141,7 @@ class RemoteConfigService {
 
   void _loadFromPrefs(SharedPreferences prefs) {
     _activeFourKHdHubBaseUrl = prefs.getString(_prefFourKHdHub);
+    _activeIdlixBaseUrl = prefs.getString(_prefIdlix);
     _activePusatfilmBaseUrl = prefs.getString(_prefPusatfilm);
     _activeJuraganfilmBaseUrl = prefs.getString(_prefJuraganfilm);
     _activeSamehadakuBaseUrl = prefs.getString(_prefSamehadaku);
@@ -225,6 +231,14 @@ class RemoteConfigService {
       final formatted = new4k.endsWith('/') ? new4k : '$new4k/';
       _activeFourKHdHubBaseUrl = formatted;
       await prefs.setString(_prefFourKHdHub, formatted);
+    }
+
+    // Idlix
+    final newIdlix = _remoteConfig!.getString(keyIdlixBaseUrl).trim();
+    if (newIdlix.isNotEmpty && newIdlix != defaultIdlixBaseUrl) {
+      final formatted = newIdlix.endsWith('/') ? newIdlix : '$newIdlix/';
+      _activeIdlixBaseUrl = formatted;
+      await prefs.setString(_prefIdlix, formatted);
     }
 
     // PusatFilm
@@ -341,6 +355,11 @@ class RemoteConfigService {
   /// 4KHDHub base URL (reads from local storage cache, then fallback default)
   String get fourKHdHubBaseUrl {
     return _activeFourKHdHubBaseUrl ?? defaultFourKHdHubBaseUrl;
+  }
+
+  /// Idlix base URL (reads from local storage cache, then fallback default)
+  String get idlixBaseUrl {
+    return _activeIdlixBaseUrl ?? defaultIdlixBaseUrl;
   }
 
   /// PusatFilm base URL (reads from local storage cache, then fallback default)
