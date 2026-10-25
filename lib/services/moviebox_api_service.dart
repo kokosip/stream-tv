@@ -47,6 +47,35 @@ class MovieBoxApiService {
   static const String DEFAULT_STREAM_REFERER = RemoteConfigService.defaultMovieBoxStreamReferer;
   static const String STREAM_REFERER = DEFAULT_STREAM_REFERER;
 
+  static const String DEFAULT_USER_AGENT =
+      'com.community.oneroom/50020118 (Linux; U; Android 12; en_US; Redmi 2201117TG; Build/S1B.220414.015; Cronet/135.0.7012.3)';
+
+  /// MovieBox-TUI v0.1.27: Returns clean headers for a direct MP4 stream (User-Agent only, no Referer or Cookie)
+  /// to prevent CDN HTTP 429 rate limiting.
+  static Map<String, String> directMp4Headers({String? userAgent}) {
+    return {
+      'User-Agent': userAgent ?? DEFAULT_USER_AGENT,
+    };
+  }
+
+  /// Sanitizes stream headers: strips Referer and Cookie if the stream is a direct MP4.
+  /// MPEG-DASH streams require a valid DASH path (`/dash/` only).
+  static Map<String, String> sanitizeStreamHeaders({
+    required Map<String, String> headers,
+    required String streamUrl,
+    bool isDash = false,
+  }) {
+    final sanitized = Map<String, String>.from(headers);
+    final dash = isDash || isValidDashPath(streamUrl);
+    if (!dash) {
+      sanitized.remove('Referer');
+      sanitized.remove('referer');
+      sanitized.remove('Cookie');
+      sanitized.remove('cookie');
+    }
+    return sanitized;
+  }
+
   static const String SECRET_KEY_DEFAULT = "76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O";
   static const String SECRET_KEY_ALT = "Xqn2nnO41/L92o1iuXhSLHTbXvY4Z5ZZ62m8mSLA";
 
@@ -624,7 +653,32 @@ class MovieBoxApiService {
     );
   }
 
+  /// Validates a base resource URL and formats it as MPEG-DASH manifest index.mpd.
+  /// MovieBox-TUI v0.1.27: strictly enforces that the path must contain `/dash/`,
+  /// rejecting legacy or unhosted `/hls/` signed targets which return HTTP 404.
+  static String? toDashMpd(String urlStr) {
+    var base = urlStr.trim();
+    while (base.endsWith('*') || base.endsWith('/')) {
+      base = base.substring(0, base.length - 1).trim();
+    }
+    if (base.isNotEmpty &&
+        (base.startsWith('http://') || base.startsWith('https://')) &&
+        base.contains('/dash/')) {
+      return '$base/index.mpd';
+    }
+    return null;
+  }
+
+  /// Checks whether a URL or path is a valid DASH manifest path (`/dash/` only, not `/hls/`).
+  static bool isValidDashPath(String url) {
+    if (url.isEmpty) return false;
+    final lower = url.toLowerCase();
+    if (lower.contains('/hls/')) return false;
+    return lower.contains('/dash/');
+  }
+
   /// Decode CloudFront-Policy or Edge-Cache-Cookie from signed cookie string to obtain MPEG-DASH manifest URL
+  /// MovieBox-TUI v0.1.27: strictly enforces `/dash/` in the decoded path policy and drops unhosted `/hls/` targets.
   static String? resolveDashManifestFromPolicy(String signCookie) {
     if (signCookie.isEmpty) return null;
     for (final part in signCookie.split(';')) {
@@ -645,14 +699,8 @@ class MovieBoxApiService {
         try {
           final decodedBytes = base64.decode(normalized);
           final urlStr = utf8.decode(decodedBytes);
-          var baseResource = urlStr.trim();
-          while (baseResource.endsWith('*') || baseResource.endsWith('/')) {
-            baseResource = baseResource.substring(0, baseResource.length - 1).trim();
-          }
-          if (baseResource.isNotEmpty &&
-              (baseResource.startsWith('http://') || baseResource.startsWith('https://'))) {
-            return '$baseResource/index.mpd';
-          }
+          final mpd = toDashMpd(urlStr);
+          if (mpd != null) return mpd;
         } catch (_) {}
       }
 
@@ -674,12 +722,8 @@ class MovieBoxApiService {
           final statements = data['Statement'] as List?;
           if (statements != null && statements.isNotEmpty) {
             final resource = statements[0]['Resource']?.toString() ?? '';
-            var clean = resource;
-            if (clean.endsWith('*')) clean = clean.substring(0, clean.length - 1);
-            if (clean.endsWith('/')) clean = clean.substring(0, clean.length - 1);
-            if (clean.startsWith('http://') || clean.startsWith('https://')) {
-              return '$clean/index.mpd';
-            }
+            final mpd = toDashMpd(resource);
+            if (mpd != null) return mpd;
           }
         } catch (_) {}
       }
@@ -749,6 +793,96 @@ class MovieBoxApiService {
     }
 
     return title.trim();
+  }
+
+  /// MovieBox-TUI v0.1.27: Recovers a direct MP4 stream from resource-position/v2 payload when encountering a deprecation notice URL.
+  /// Matches on resourceId, season, episode, verifies http/https URL, updates file size,
+  /// sets direct_file to true, and strips Referer header (direct MP4 CDN rejects DASH Referer with 429).
+  static Map<String, dynamic>? recoverResourceFromPositionPayload({
+    required Map<String, dynamic> payload,
+    required Map<String, dynamic> original,
+    required String userAgent,
+  }) {
+    final originalResourceId = (original['resourceId'] ?? original['resource_id'] ?? original['id'])?.toString();
+    if (originalResourceId == null || originalResourceId.isEmpty) return null;
+
+    final origSe = int.tryParse(original['se']?.toString() ?? '') ?? 0;
+    final origEp = int.tryParse(original['ep']?.toString() ?? '') ?? 0;
+
+    final data = (payload['data'] is Map) ? payload['data'] as Map : payload;
+    final items = data['list'] ?? data['items'] ?? (payload['list'] ?? payload['items']);
+    if (items is! List) return null;
+
+    for (final item in items) {
+      if (item is! Map) continue;
+      final candidateId = (item['resourceId'] ?? item['resource_id'] ?? item['id'])?.toString();
+      if (candidateId != originalResourceId) continue;
+
+      final candSe = int.tryParse(item['se']?.toString() ?? '') ?? 0;
+      final candEp = int.tryParse(item['ep']?.toString() ?? '') ?? 0;
+      if (candSe != origSe || candEp != origEp) continue;
+
+      final candUrl = (item['resourceLink'] ?? item['resource_link'] ?? item['url'] ?? '').toString();
+      if (candUrl.isEmpty || isDeprecationNoticeUrl(candUrl)) continue;
+
+      final uri = Uri.tryParse(candUrl);
+      if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) continue;
+
+      final recovered = Map<String, dynamic>.from(original);
+      recovered['resourceLink'] = candUrl;
+      recovered['resource_link'] = candUrl;
+      recovered['url'] = candUrl;
+      recovered['direct_file'] = true;
+      recovered['directFile'] = true;
+      recovered['format'] = 'MP4';
+      recovered['signCookie'] = '';
+
+      // The original size belongs to the placeholder clip, not the recovered file.
+      final candSize = int.tryParse(item['size']?.toString() ?? '') ?? 0;
+      if (candSize > 0) {
+        recovered['size'] = candSize;
+      }
+
+      final candRes = int.tryParse(item['resolution']?.toString() ?? '');
+      if (candRes != null && candRes > 0) {
+        recovered['resolution'] ??= candRes;
+      }
+
+      // Direct MP4s reject the DASH Referer with HTTP 429: send only User-Agent
+      final directHeaders = directMp4Headers(userAgent: userAgent);
+      recovered['headers'] = directHeaders;
+      recovered['httpHeaders'] = directHeaders;
+
+      return recovered;
+    }
+    return null;
+  }
+
+  /// Recovers a stream if its URL points to a deprecation notice placeholder video.
+  Future<Map<String, dynamic>?> recoverNoticeStream({
+    required String subjectId,
+    required Map<String, dynamic> stream,
+  }) async {
+    final link = (stream['resourceLink'] ?? stream['resource_link'] ?? stream['url'] ?? '').toString();
+    if (!isDeprecationNoticeUrl(link)) return stream;
+
+    final resourceId = (stream['resourceId'] ?? stream['resource_id'] ?? stream['id'])?.toString();
+    if (resourceId == null || resourceId.isEmpty) return null;
+
+    try {
+      final posPayload = await getResourcePosition(
+        subjectId: subjectId,
+        resourceId: resourceId,
+        failedUrl: link,
+      );
+      return recoverResourceFromPositionPayload(
+        payload: posPayload,
+        original: stream,
+        userAgent: _userAgent,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Search movies & TV shows
@@ -831,19 +965,123 @@ class MovieBoxApiService {
     return _request("GET", path);
   }
 
+  /// MovieBox-TUI v0.1.27: Generates the query path for targeting exact episode resources via `/resource/v2`.
+  /// The legacy resource listing ignores se/ep and paginates the entire series.
+  static String episodeResourcePath({
+    required String subjectId,
+    int se = 0,
+    int ep = 0,
+    int page = 1,
+    int perPage = 20,
+    int resolution = 0,
+  }) {
+    return "/wefeed-mobile-bff/subject-api/resource/v2?subjectId=$subjectId&page=$page&perPage=$perPage&all=0&startPosition=1&endPosition=1&pagerMode=2&resolution=$resolution&se=$se&epFrom=$ep&epTo=$ep&isVip=true";
+  }
+
+  /// MovieBox-TUI v0.1.27: Generates the failover query path to recover real signed MP4 from deprecation notice clip.
+  static String resourcePositionPath({
+    required String subjectId,
+    required String resourceId,
+    required String failedUrl,
+  }) {
+    return "/wefeed-mobile-bff/subject-api/resource-position/v2?subjectId=$subjectId&resourceId=$resourceId&failUrl=${Uri.encodeComponent(failedUrl)}&failCode=404&resourceNum=0&isVip=true";
+  }
+
+  /// Generates the legacy resource listing path with pagination.
+  static String resourcePagePath({
+    required String subjectId,
+    int se = 0,
+    int ep = 0,
+    int resolution = 0,
+    int page = 1,
+    int perPage = 20,
+  }) {
+    final resParam = resolution > 0 ? '&resolution=$resolution' : '';
+    if (se == 0 && ep == 0) {
+      return "/wefeed-mobile-bff/subject-api/resource?subjectId=$subjectId&page=$page&perPage=$perPage$resParam";
+    } else {
+      return "/wefeed-mobile-bff/subject-api/resource?subjectId=$subjectId&se=$se&ep=$ep&page=$page&perPage=$perPage$resParam";
+    }
+  }
+
+  /// MovieBox-TUI v0.1.27: Filters a list of raw resource items strictly matching the requested season and episode.
+  /// If [se] == 0 and [ep] == 0 (e.g. movie), returns all items.
+  static List<Map<String, dynamic>> filterEpisodeResources(
+    List<dynamic> items, {
+    int se = 0,
+    int ep = 0,
+  }) {
+    final List<Map<String, dynamic>> matched = [];
+    for (final item in items) {
+      if (item is! Map) continue;
+      final map = Map<String, dynamic>.from(item);
+      final itemSe = int.tryParse(map['se']?.toString() ?? '') ?? 0;
+      final itemEp = int.tryParse(map['ep']?.toString() ?? '') ?? 0;
+      if (se == 0 && ep == 0) {
+        matched.add(map);
+      } else if (itemSe == se && itemEp == ep) {
+        matched.add(map);
+      }
+    }
+    return matched;
+  }
+
+  /// MovieBox-TUI v0.1.27: Episode resource endpoint using /resource/v2 targeting exact seasons & episodes.
+  /// The legacy resource listing ignores se/ep and paginates the entire series.
+  Future<Map<String, dynamic>> getEpisodeResources({
+    required String subjectId,
+    int se = 0,
+    int ep = 0,
+    int resolution = 0,
+    int page = 1,
+    int perPage = 20,
+  }) async {
+    return _request(
+      "GET",
+      episodeResourcePath(
+        subjectId: subjectId,
+        se: se,
+        ep: ep,
+        page: page,
+        perPage: perPage,
+        resolution: resolution,
+      ),
+    );
+  }
+
+  /// MovieBox-TUI v0.1.27: Failover endpoint to recover original direct stream from deprecation notice MP4.
+  Future<Map<String, dynamic>> getResourcePosition({
+    required String subjectId,
+    required String resourceId,
+    required String failedUrl,
+  }) async {
+    return _request(
+      "GET",
+      resourcePositionPath(
+        subjectId: subjectId,
+        resourceId: resourceId,
+        failedUrl: failedUrl,
+      ),
+    );
+  }
+
   /// Legacy raw resource endpoint (M3U8 / MP4 files)
   Future<Map<String, dynamic>> _getRawResources({
     required String subjectId,
     int se = 0,
     int ep = 0,
     int resolution = 1080,
+    int page = 1,
   }) async {
-    final queryParams = (se > 0 || ep > 0)
-        ? "subjectId=$subjectId&se=$se&ep=$ep&page=1&perPage=20${resolution > 0 ? '&resolution=$resolution' : ''}"
-        : "subjectId=$subjectId&page=1&perPage=20${resolution > 0 ? '&resolution=$resolution' : ''}";
     return _request(
       "GET",
-      "/wefeed-mobile-bff/subject-api/resource?$queryParams",
+      resourcePagePath(
+        subjectId: subjectId,
+        se: se,
+        ep: ep,
+        resolution: resolution,
+        page: page,
+      ),
     );
   }
 
@@ -857,34 +1095,45 @@ class MovieBoxApiService {
     int ep = 0,
     int resolution = 1080,
   }) async {
-    // 1. Fetch play-info/v2 and raw resources in parallel
+    // 1. Fetch play-info/v2 and exact episode resource/v2 in parallel (MovieBox-TUI v0.1.27)
     final playInfoFuture = getPlayInfo(subjectId: subjectId, se: se, ep: ep)
         .catchError((_) => <String, dynamic>{});
-    final rawResourceFuture = _getRawResources(
+    final episodeResourceFuture = getEpisodeResources(
       subjectId: subjectId,
       se: se,
       ep: ep,
-      resolution: resolution,
+      resolution: 0,
     ).catchError((_) => <String, dynamic>{});
 
-    final results = await Future.wait([playInfoFuture, rawResourceFuture]);
+    final results = await Future.wait([playInfoFuture, episodeResourceFuture]);
     final playInfo = results[0];
-    final rawRes = results[1];
+    var rawRes = results[1];
+
+    var rawList = (rawRes['list'] ?? (rawRes['data'] is Map ? rawRes['data']['list'] : null) ?? []) as List<dynamic>;
+
+    // Fallback to legacy raw resources if /resource/v2 returned empty or failed.
+    // Upstream calculates the page based on episode: (ep - 1) ~/ 20 + 1
+    // because legacy resource listing paginates the entire series.
+    if (rawList.isEmpty) {
+      try {
+        final legacyPage = ep > 0 ? ((ep - 1) ~/ 20 + 1) : 1;
+        rawRes = await _getRawResources(
+          subjectId: subjectId,
+          se: se,
+          ep: ep,
+          resolution: resolution,
+          page: legacyPage,
+        ).catchError((_) => <String, dynamic>{});
+        rawList = (rawRes['list'] ?? (rawRes['data'] is Map ? rawRes['data']['list'] : null) ?? []) as List<dynamic>;
+      } catch (_) {}
+    }
 
     // Grab raw resources list to extract matching resourceId (needed for captions)
-    final rawList = (rawRes['list'] ?? (rawRes['data'] is Map ? rawRes['data']['list'] : null) ?? []) as List<dynamic>;
     String? matchedResourceId;
-    for (final item in rawList) {
-      if (item is Map) {
-        final itemSe = int.tryParse(item['se']?.toString() ?? '') ?? 0;
-        final itemEp = int.tryParse(item['ep']?.toString() ?? '') ?? 0;
-        if ((se == 0 && ep == 0) || (itemSe == se && itemEp == ep)) {
-          matchedResourceId = item['resourceId']?.toString() ?? item['id']?.toString();
-          if (matchedResourceId != null && matchedResourceId.isNotEmpty) break;
-        }
-      }
-    }
-    if (matchedResourceId == null && rawList.isNotEmpty && rawList.first is Map) {
+    final matchedItems = filterEpisodeResources(rawList, se: se, ep: ep);
+    if (matchedItems.isNotEmpty) {
+      matchedResourceId = matchedItems.first['resourceId']?.toString() ?? matchedItems.first['id']?.toString();
+    } else if (rawList.isNotEmpty && rawList.first is Map) {
       matchedResourceId = rawList.first['resourceId']?.toString() ?? rawList.first['id']?.toString();
     }
 
@@ -900,16 +1149,43 @@ class MovieBoxApiService {
       // Attempt DASH manifest extraction from signCookie
       String? playableUrl = resolveDashManifestFromPolicy(signCookie);
 
-      // If no DASH manifest, fallback to direct streamUrl if not a notice video
+      // If no DASH manifest, check if streamUrl is a deprecation notice URL and attempt recovery
       if (playableUrl == null) {
-        if (!isDeprecationNoticeUrl(streamUrl) && streamUrl.startsWith('http')) {
-          playableUrl = streamUrl;
+        if (isDeprecationNoticeUrl(streamUrl)) {
+          final streamId = st['id']?.toString() ?? matchedResourceId;
+          if (streamId != null && streamId.isNotEmpty) {
+            final mockItem = {
+              'resourceId': streamId,
+              'se': se,
+              'ep': ep,
+              'size': int.tryParse(st['size']?.toString() ?? '') ?? 0,
+              'url': streamUrl,
+              'resourceLink': streamUrl,
+            };
+            final recovered = await recoverNoticeStream(
+              subjectId: subjectId,
+              stream: mockItem,
+            );
+            if (recovered != null) {
+              playableUrl = (recovered['resourceLink'] ?? recovered['url'])?.toString();
+            }
+          }
+        } else if (streamUrl.startsWith('http')) {
+          final isStreamMpd = streamUrl.toLowerCase().contains('.mpd');
+          final isStreamDashFormat = (st['format'] ?? '').toString().toUpperCase() == 'DASH';
+          if ((isStreamMpd || isStreamDashFormat) && !isValidDashPath(streamUrl)) {
+            // Drop unhosted /hls/ DASH manifests to prevent HTTP 404
+            playableUrl = null;
+          } else {
+            playableUrl = streamUrl;
+          }
         }
       }
 
       if (playableUrl == null) continue;
 
-      final isDash = playableUrl.endsWith('.mpd') || (st['format'] ?? '').toString().toUpperCase() == 'DASH';
+      final isDash = (playableUrl.endsWith('.mpd') && isValidDashPath(playableUrl)) ||
+          ((st['format'] ?? '').toString().toUpperCase() == 'DASH' && isValidDashPath(playableUrl));
       final resStr = (st['resolutions'] ?? playData['displayResolutions'] ?? '1080,720,480').toString();
       final resList = resStr
           .split(',')
@@ -919,17 +1195,21 @@ class MovieBoxApiService {
       resList.sort((a, b) => b.compareTo(a)); // Descending resolution sorting
       final maxRes = resList.isNotEmpty ? resList.first : 1080;
 
+      // MovieBox-TUI v0.1.27: Direct MP4s reject the DASH Referer with HTTP 429 throttling.
+      // Strip Referer and Cookie headers when not MPEG-DASH.
       final headers = <String, String>{
         "User-Agent": _userAgent,
-        "Referer": streamReferer,
       };
-      final cleanCookie = signCookie
-          .split(';')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .join('; ');
-      if (cleanCookie.isNotEmpty) {
-        headers["Cookie"] = cleanCookie;
+      if (isDash) {
+        headers["Referer"] = streamReferer;
+        final cleanCookie = signCookie
+            .split(';')
+            .map((s) => s.trim())
+            .where((s) => s.isNotEmpty)
+            .join('; ');
+        if (cleanCookie.isNotEmpty) {
+          headers["Cookie"] = cleanCookie;
+        }
       }
 
       final streamId = st['id']?.toString() ?? matchedResourceId ?? '';
@@ -983,15 +1263,18 @@ class MovieBoxApiService {
               ? "$title S${se.toString().padLeft(2, '0')}E${ep.toString().padLeft(2, '0')} ${maxRes}p $codec"
               : "$title ${maxRes}p $codec",
           'headers': headers,
-          'signCookie': signCookie,
+          'signCookie': isDash ? signCookie : '',
           'se': se,
           'ep': ep,
+          if (!isDash) 'direct_file': true,
+          if (!isDash) 'directFile': true,
         });
       }
     }
 
-    // MovieBox-TUI v0.1.24: Concurrently merge play-info/v2 DASH streams and
-    // high-bitrate server files, deduplicate links, and sort numerically by resolution & size.
+    // MovieBox-TUI v0.1.24 / v0.1.27: Concurrently merge play-info/v2 DASH streams and
+    // high-bitrate direct server files, recover upgrade notice clips via resource-position/v2,
+    // strip DASH Referer from direct MP4s, deduplicate links, and sort numerically by resolution & size.
     final Set<String> seenBaseUrls = {};
     final List<Map<String, dynamic>> combinedReleases = [];
 
@@ -1005,18 +1288,23 @@ class MovieBoxApiService {
       combinedReleases.add(st);
     }
 
-    for (final item in rawList) {
-      if (item is! Map) continue;
-      final rawMap = Map<String, dynamic>.from(item);
-      final link = (rawMap['resourceLink'] ?? rawMap['resource_link'] ?? rawMap['url'] ?? '').toString();
-      if (link.isEmpty || isDeprecationNoticeUrl(link)) continue;
+    for (var rawMap in filterEpisodeResources(rawList, se: se, ep: ep)) {
+      String link = (rawMap['resourceLink'] ?? rawMap['resource_link'] ?? rawMap['url'] ?? '').toString();
+      final resId = (rawMap['resourceId'] ?? rawMap['id'])?.toString();
 
-      final itemSe = int.tryParse(rawMap['se']?.toString() ?? '') ?? 0;
-      final itemEp = int.tryParse(rawMap['ep']?.toString() ?? '') ?? 0;
-      final matchesEpisode = (se == 0 && ep == 0) ||
-          (itemSe == se && itemEp == ep) ||
-          (itemSe == 0 && itemEp == 0);
-      if (!matchesEpisode) continue;
+      // MovieBox-TUI v0.1.27: Recover real signed MP4 via resource-position/v2 if placeholder clip returned
+      if (isDeprecationNoticeUrl(link)) {
+        final recovered = await recoverNoticeStream(
+          subjectId: subjectId,
+          stream: rawMap,
+        );
+        if (recovered != null) {
+          rawMap = recovered;
+          link = (rawMap['resourceLink'] ?? rawMap['resource_link'] ?? rawMap['url'] ?? '').toString();
+        }
+      }
+
+      if (link.isEmpty || isDeprecationNoticeUrl(link)) continue;
 
       final base = link.split('?').first.trim();
       final res = rawMap['resolution']?.toString() ?? '';
@@ -1028,6 +1316,13 @@ class MovieBoxApiService {
       rawMap['resourceLink'] ??= link;
       rawMap['resource_link'] ??= link;
       rawMap['url'] ??= link;
+      rawMap['direct_file'] = true;
+      rawMap['directFile'] = true;
+      rawMap['format'] = 'MP4';
+      rawMap['signCookie'] = '';
+      // MovieBox-TUI v0.1.27: Direct MP4s reject DASH Referer and signed cookies with HTTP 429
+      rawMap['headers'] = directMp4Headers(userAgent: _userAgent);
+
       combinedReleases.add(rawMap);
     }
 

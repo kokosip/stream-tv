@@ -10,7 +10,7 @@ import 'package:MovieBox/services/app_language_service.dart';
 void main() {
   group('MovieBox-TUI v0.1.22 Updates', () {
     test('MovieBoxApiService extracts DASH manifest from Edge-Cache-Cookie urlprefix', () {
-      const rawPrefixUrl = 'https://stream.example.com/videos/dash_manifest';
+      const rawPrefixUrl = 'https://stream.example.com/dash/manifest';
       final base64Prefix = base64UrlEncode(utf8.encode(rawPrefixUrl)).replaceAll('=', '');
       final cookieHeader = 'Edge-Cache-Cookie=urlprefix=$base64Prefix:sign=xyz123:t=999999999';
 

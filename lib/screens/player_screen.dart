@@ -315,19 +315,40 @@ class _PlayerScreenState extends State<PlayerScreen> {
     }
 
     if (stream == null) return null;
+
+    final streamUrl = (stream['resourceLink'] ?? stream['resource_link'] ?? stream['url'] ?? widget.streamUrl).toString().toLowerCase();
+    final isDash = MovieBoxApiService.isValidDashPath(streamUrl) ||
+        ((stream['format'] ?? '').toString().toUpperCase() == 'DASH' && !streamUrl.contains('/hls/'));
+
+    Map<String, String>? headers;
     if (stream['headers'] is Map) {
       final rawMap = stream['headers'] as Map;
-      return rawMap.map((k, v) => MapEntry(k.toString(), v.toString()));
+      headers = rawMap.map((k, v) => MapEntry(k.toString(), v.toString()));
+    } else {
+      final signCookie = stream['signCookie']?.toString();
+      if (isDash && signCookie != null && signCookie.isNotEmpty) {
+        headers = {
+          'User-Agent': 'com.community.oneroom/50020118 (Linux; U; Android 12; en_US; Redmi 2201117TG; Build/S1B.220414.015; Cronet/135.0.7012.3)',
+          'Referer': 'https://sportslive.wine',
+          'Cookie': signCookie.trim(),
+        };
+      } else {
+        headers = {
+          'User-Agent': 'com.community.oneroom/50020118 (Linux; U; Android 12; en_US; Redmi 2201117TG; Build/S1B.220414.015; Cronet/135.0.7012.3)',
+        };
+      }
     }
-    final signCookie = stream['signCookie']?.toString();
-    if (signCookie != null && signCookie.isNotEmpty) {
-      return {
-        'User-Agent': 'com.community.oneroom/50020118 (Linux; U; Android 12; en_US; Redmi 2201117TG; Build/S1B.220414.015; Cronet/135.0.7012.3)',
-        'Referer': 'https://sportslive.wine',
-        'Cookie': signCookie.trim(),
-      };
+
+    // MovieBox-TUI v0.1.27: Direct MP4 CDNs reject requests with DASH Referer or Cookies
+    // with HTTP 429 rate limiting. Strip Referer and Cookie completely on direct MP4s.
+    if (!isDash && headers != null) {
+      headers.remove('Referer');
+      headers.remove('referer');
+      headers.remove('Cookie');
+      headers.remove('cookie');
     }
-    return null;
+
+    return headers;
   }
 
   void _enterPipMode() async {
@@ -736,8 +757,25 @@ class _PlayerScreenState extends State<PlayerScreen> {
         _playbackTrace = t;
       });
 
-      final headers = _extractStreamHeaders(_currentStream ?? widget.currentStream);
-      await _player.open(Media(widget.streamUrl, httpHeaders: headers));
+      // MovieBox-TUI v0.1.27: Recover real signed stream if placeholder notice clip detected before playback
+      String playUrl = widget.streamUrl;
+      var curStream = _currentStream ?? widget.currentStream;
+      if (MovieBoxApiService.isDeprecationNoticeUrl(playUrl) && curStream != null) {
+        try {
+          final recovered = await MovieBoxApiService().recoverNoticeStream(
+            subjectId: widget.subjectId,
+            stream: curStream,
+          );
+          if (recovered != null) {
+            curStream = recovered;
+            _currentStream = recovered;
+            playUrl = (recovered['resourceLink'] ?? recovered['resource_link'] ?? recovered['url'] ?? playUrl).toString();
+          }
+        } catch (_) {}
+      }
+
+      final headers = _extractStreamHeaders(curStream);
+      await _player.open(Media(playUrl, httpHeaders: headers));
       await _syncSubtitleTracks();
     } catch (e) {
       _showErrorDialog("Failed to initialize video player: $e");
@@ -2656,6 +2694,20 @@ class _PlayerScreenState extends State<PlayerScreen> {
         newUrl = await widget.onSwitchQuality!(stream);
       } else {
         newUrl = (stream['url'] ?? stream['link'] ?? stream['src'] ?? '').toString();
+      }
+
+      // MovieBox-TUI v0.1.27: Recover real signed stream if switched quality is a placeholder notice clip
+      if (newUrl != null && MovieBoxApiService.isDeprecationNoticeUrl(newUrl)) {
+        try {
+          final recovered = await MovieBoxApiService().recoverNoticeStream(
+            subjectId: widget.subjectId,
+            stream: stream,
+          );
+          if (recovered != null) {
+            stream.addAll(recovered);
+            newUrl = (recovered['resourceLink'] ?? recovered['resource_link'] ?? recovered['url'] ?? newUrl).toString();
+          }
+        } catch (_) {}
       }
 
       if (newUrl != null && newUrl.isNotEmpty && mounted) {

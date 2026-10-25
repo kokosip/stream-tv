@@ -257,7 +257,8 @@ class DownloadService {
     } else {
       final dir = await _getDownloadDir();
       final cleanTitle = _sanitizeFileName("${id}_$quality");
-      final isDash = streamUrl.toLowerCase().contains('.mpd') || streamUrl.toLowerCase().contains('/dash/');
+      final isDash = MovieBoxApiService.isValidDashPath(streamUrl) ||
+          (streamUrl.toLowerCase().contains('.mpd') && !streamUrl.toLowerCase().contains('/hls/'));
       final filePath = isDash ? "${dir.path}/$cleanTitle/index.mpd" : "${dir.path}/$cleanTitle.mp4";
 
       item = DownloadItem(
@@ -307,8 +308,21 @@ class DownloadService {
       headers['User-Agent'] =
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
     } else {
+      // MovieBox or generic provider
+      final streamLower = item.streamUrl.toLowerCase();
+      final isDash = MovieBoxApiService.isValidDashPath(streamLower) ||
+          (streamLower.contains('.mpd') && !streamLower.contains('/hls/'));
       headers['User-Agent'] ??= 'ExoPlayer/2.18.1 (Linux; Android 11)';
-      headers['Referer'] ??= RemoteConfigService.instance.movieboxStreamReferer;
+      if (isDash) {
+        headers['Referer'] ??= RemoteConfigService.instance.movieboxStreamReferer;
+      } else {
+        // MovieBox-TUI v0.1.27: Direct MP4 CDNs reject requests with DASH Referer or Cookies
+        // with HTTP 429 rate limiting. Strip Referer and Cookie completely on direct MP4s.
+        headers.remove('Referer');
+        headers.remove('referer');
+        headers.remove('Cookie');
+        headers.remove('cookie');
+      }
     }
     return headers;
   }
@@ -328,17 +342,30 @@ class DownloadService {
         final link = r['resourceLink'] ?? r['resource_link'];
         if (link != null && link.toString().isNotEmpty) {
           item.streamUrl = link.toString();
+          final streamLower = item.streamUrl.toLowerCase();
+          final isDashLink = MovieBoxApiService.isValidDashPath(streamLower) ||
+              ((r['format'] ?? '').toString().toUpperCase() == 'DASH' && !streamLower.contains('/hls/'));
           if (r['headers'] is Map) {
             item.headers = Map<String, String>.from(r['headers']);
           } else {
             final sc = (r['signCookie'] ?? '').toString();
-            if (sc.isNotEmpty) {
+            if (sc.isNotEmpty && isDashLink) {
               item.headers = {
                 'User-Agent': 'ExoPlayer/2.18.1 (Linux; Android 11)',
                 'Referer': RemoteConfigService.instance.movieboxStreamReferer,
                 'Cookie': sc.trim(),
               };
+            } else {
+              item.headers = {
+                'User-Agent': 'ExoPlayer/2.18.1 (Linux; Android 11)',
+              };
             }
+          }
+          if (!isDashLink) {
+            item.headers?.remove('Referer');
+            item.headers?.remove('referer');
+            item.headers?.remove('Cookie');
+            item.headers?.remove('cookie');
           }
           _updateItemInList(item);
           await _saveToPrefs();
@@ -356,7 +383,9 @@ class DownloadService {
     _activeClients[item.id] = client;
 
     try {
-      final isDash = item.streamUrl.toLowerCase().contains('.mpd') || item.streamUrl.toLowerCase().contains('/dash/');
+      final streamLower = item.streamUrl.toLowerCase();
+      final isDash = MovieBoxApiService.isValidDashPath(streamLower) ||
+          (streamLower.contains('.mpd') && !streamLower.contains('/hls/'));
       if (isDash) {
         await _executeDashDownload(item, client);
         return;
@@ -381,9 +410,15 @@ class DownloadService {
 
       var response = await client.send(request);
 
-      // If CDN link expired or rejected (403, 410, 428), attempt auto-refresh from MovieBox API
-      if ((response.statusCode == 403 || response.statusCode == 410 || response.statusCode == 428) &&
+      // If CDN link expired, rate-limited, or rejected (403, 410, 428, 429), attempt auto-refresh from MovieBox API
+      if ((response.statusCode == 403 ||
+              response.statusCode == 410 ||
+              response.statusCode == 428 ||
+              response.statusCode == 429) &&
           item.provider.toLowerCase() == 'moviebox') {
+        if (response.statusCode == 429) {
+          await Future.delayed(const Duration(milliseconds: 1000));
+        }
         final refreshed = await _refreshMovieBoxLink(item);
         if (refreshed) {
           reqHeaders = _buildRequestHeaders(item);
@@ -504,9 +539,15 @@ class DownloadService {
     var reqHeaders = _buildRequestHeaders(item);
     var mpdRes = await client.get(Uri.parse(item.streamUrl), headers: reqHeaders);
 
-    // Auto-refresh if 403, 410, 428
-    if ((mpdRes.statusCode == 403 || mpdRes.statusCode == 410 || mpdRes.statusCode == 428) &&
+    // Auto-refresh if 403, 410, 428, 429
+    if ((mpdRes.statusCode == 403 ||
+            mpdRes.statusCode == 410 ||
+            mpdRes.statusCode == 428 ||
+            mpdRes.statusCode == 429) &&
         item.provider.toLowerCase() == 'moviebox') {
+      if (mpdRes.statusCode == 429) {
+        await Future.delayed(const Duration(milliseconds: 1000));
+      }
       final refreshed = await _refreshMovieBoxLink(item);
       if (refreshed) {
         reqHeaders = _buildRequestHeaders(item);
@@ -635,7 +676,14 @@ class DownloadService {
       // Download video chunk
       final vChunkUrl = '${baseUrl}chunk-stream$videoRepId-$padIdx.m4s';
       var vRes = await client.get(Uri.parse(vChunkUrl), headers: reqHeaders);
-      if ((vRes.statusCode == 403 || vRes.statusCode == 410) && item.provider.toLowerCase() == 'moviebox') {
+      if ((vRes.statusCode == 403 ||
+              vRes.statusCode == 410 ||
+              vRes.statusCode == 428 ||
+              vRes.statusCode == 429) &&
+          item.provider.toLowerCase() == 'moviebox') {
+        if (vRes.statusCode == 429) {
+          await Future.delayed(const Duration(milliseconds: 1000));
+        }
         final refreshed = await _refreshMovieBoxLink(item);
         if (refreshed) {
           reqHeaders = _buildRequestHeaders(item);

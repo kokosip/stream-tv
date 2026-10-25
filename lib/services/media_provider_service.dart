@@ -244,10 +244,23 @@ class MediaProviderService {
     );
   }
 
-  /// Resolve stream playback source (handles 4KHDHub HubCloud/PixelDrain resolving)
-  Future<Map<String, dynamic>?> resolveRelease(Map<String, dynamic> resourceItem) async {
+  /// Resolve stream playback source (handles 4KHDHub HubCloud/PixelDrain resolving and MovieBox notice failover recovery)
+  Future<Map<String, dynamic>?> resolveRelease(
+    Map<String, dynamic> resourceItem, {
+    String? subjectId,
+  }) async {
     if (AppSourceService.isFourKHdHub) {
       return _fourKHdHub.resolveRelease(resourceItem);
+    }
+    final url = (resourceItem['resourceLink'] ?? resourceItem['resource_link'] ?? resourceItem['url'] ?? '').toString();
+    if (MovieBoxApiService.isDeprecationNoticeUrl(url)) {
+      final sId = subjectId ?? resourceItem['subjectId']?.toString() ?? resourceItem['subject_id']?.toString() ?? '';
+      if (sId.isNotEmpty) {
+        return _movieBox.recoverNoticeStream(
+          subjectId: sId,
+          stream: resourceItem,
+        );
+      }
     }
     return null;
   }

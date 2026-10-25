@@ -3047,8 +3047,20 @@ class _DetailScreenState extends State<DetailScreen> {
         return null;
       }
     } else {
-      final url = stream['resourceLink'] ?? stream['resource_link'] ?? stream['url'];
-      return url?.toString();
+      var url = (stream['resourceLink'] ?? stream['resource_link'] ?? stream['url'])?.toString();
+      if (url != null && MovieBoxApiService.isDeprecationNoticeUrl(url)) {
+        try {
+          final recovered = await _api.recoverNoticeStream(
+            subjectId: _selectedSubjectId,
+            stream: stream,
+          );
+          if (recovered != null) {
+            stream.addAll(recovered);
+            url = (stream['resourceLink'] ?? stream['resource_link'] ?? stream['url'])?.toString();
+          }
+        } catch (_) {}
+      }
+      return url;
     }
   }
 
@@ -3542,8 +3554,24 @@ class _DetailScreenState extends State<DetailScreen> {
       });
 
       final bestStream = filteredList.first;
-      final String nextStreamUrl = bestStream['resourceLink'] ?? bestStream['resource_link'] ?? '';
-      final String nextResourceId = bestStream['resourceId']?.toString() ?? bestStream['resource_id']?.toString() ?? '';
+      var nextStreamUrl = (bestStream['resourceLink'] ?? bestStream['resource_link'] ?? bestStream['url'] ?? '').toString();
+      var nextResourceId = bestStream['resourceId']?.toString() ?? bestStream['resource_id']?.toString() ?? '';
+
+      // MovieBox-TUI v0.1.27: Recover notice placeholder clip if needed
+      if (MovieBoxApiService.isDeprecationNoticeUrl(nextStreamUrl)) {
+        try {
+          final recovered = await _api.recoverNoticeStream(
+            subjectId: _selectedSubjectId,
+            stream: bestStream,
+          );
+          if (recovered != null) {
+            bestStream.addAll(recovered);
+            nextStreamUrl = (bestStream['resourceLink'] ?? bestStream['resource_link'] ?? bestStream['url'] ?? '').toString();
+            nextResourceId = bestStream['resourceId']?.toString() ?? bestStream['resource_id']?.toString() ?? nextResourceId;
+          }
+        } catch (_) {}
+      }
+
       if (nextStreamUrl.isEmpty) return null;
 
       final List<String> siblingIds = [widget.subjectId];
@@ -4710,14 +4738,31 @@ class _DetailScreenState extends State<DetailScreen> {
       return;
     }
 
-    final String streamUrl = stream['resourceLink'] ?? stream['resource_link'] ?? "";
-    final String resourceId = stream['resourceId']?.toString() ?? stream['resource_id']?.toString() ?? "";
+    var streamUrl = (stream['resourceLink'] ?? stream['resource_link'] ?? stream['url'] ?? "").toString();
+    var resourceId = stream['resourceId']?.toString() ?? stream['resource_id']?.toString() ?? "";
 
     if (streamUrl.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Stream URL is empty.')),
       );
       return;
+    }
+
+    // MovieBox-TUI v0.1.27: Recover real signed stream if placeholder notice clip detected
+    if (MovieBoxApiService.isDeprecationNoticeUrl(streamUrl)) {
+      try {
+        final recovered = await _api.recoverNoticeStream(
+          subjectId: _selectedSubjectId,
+          stream: stream,
+        );
+        if (recovered != null) {
+          stream.addAll(recovered);
+          streamUrl = (stream['resourceLink'] ?? stream['resource_link'] ?? stream['url'] ?? "").toString();
+          resourceId = stream['resourceId']?.toString() ?? stream['resource_id']?.toString() ?? resourceId;
+        }
+      } catch (e) {
+        debugPrint("Error recovering deprecation notice stream in _playStream: $e");
+      }
     }
 
     // Show loading spinner while fetching subtitles
@@ -5370,17 +5415,33 @@ class _DetailScreenState extends State<DetailScreen> {
                                 if (streamUrl.isEmpty) return;
 
                                 Map<String, String>? streamHeaders;
+                                final streamLower = streamUrl.toLowerCase();
+                                final isDash = MovieBoxApiService.isValidDashPath(streamLower) ||
+                                    ((streamData['format'] ?? '').toString().toUpperCase() == 'DASH' && !streamLower.contains('/hls/'));
                                 if (streamData['headers'] is Map) {
                                   streamHeaders = Map<String, String>.from(streamData['headers']);
                                 } else {
                                   final signCookie = streamData['signCookie']?.toString();
-                                  if (signCookie != null && signCookie.isNotEmpty) {
+                                  if (isDash && signCookie != null && signCookie.isNotEmpty) {
                                     streamHeaders = {
                                       'User-Agent': 'ExoPlayer/2.18.1 (Linux; Android 11)',
                                       'Referer': RemoteConfigService.instance.movieboxStreamReferer,
                                       'Cookie': signCookie.trim(),
                                     };
+                                  } else {
+                                    streamHeaders = {
+                                      'User-Agent': 'ExoPlayer/2.18.1 (Linux; Android 11)',
+                                    };
                                   }
+                                }
+
+                                // MovieBox-TUI v0.1.27: Direct MP4 CDNs reject requests with DASH Referer or Cookies
+                                // with HTTP 429 rate limiting. Strip Referer and Cookie completely on direct MP4s.
+                                if (!isDash && streamHeaders != null) {
+                                  streamHeaders.remove('Referer');
+                                  streamHeaders.remove('referer');
+                                  streamHeaders.remove('Cookie');
+                                  streamHeaders.remove('cookie');
                                 }
 
                                 await _downloadService.startDownload(
