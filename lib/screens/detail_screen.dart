@@ -14,6 +14,7 @@ import '../services/anichin_api_service.dart';
 import '../services/dracinsi_api_service.dart';
 import '../services/drakorkita_api_service.dart';
 import '../services/sorastream_api_service.dart';
+import '../services/idlix_api_service.dart';
 import '../services/media_provider_service.dart';
 import '../services/kisskh_api_service.dart';
 import '../services/dramacool_api_service.dart';
@@ -64,6 +65,7 @@ class _DetailScreenState extends State<DetailScreen> {
   final DracinSiApiService _dracinsiApi = DracinSiApiService();
   final DrakorkitaApiService _drakorkitaApi = DrakorkitaApiService();
   final SorastreamApiService _sorastreamApi = SorastreamApiService();
+  final IdlixApiService _idlixApi = IdlixApiService();
   final MediaProviderService _mediaProvider = MediaProviderService();
   final DownloadService _downloadService = DownloadService.instance;
   
@@ -97,6 +99,9 @@ class _DetailScreenState extends State<DetailScreen> {
   bool get _isSoraStream =>
       _activeProvider.toLowerCase() == 'sorastream' ||
       widget.subjectId.startsWith('sorastream_');
+  bool get _isIdlix =>
+      _activeProvider.toLowerCase() == 'idlix' ||
+      widget.subjectId.startsWith('idlix_');
   bool get _isTmdb {
     if (widget.provider.toLowerCase() == 'tmdb') return true;
     if (widget.subjectId.startsWith('tmdb_')) return true;
@@ -174,6 +179,8 @@ class _DetailScreenState extends State<DetailScreen> {
         initialProv = 'drakorkita';
       } else if (sId.startsWith('sorastream_')) {
         initialProv = 'sorastream';
+      } else if (sId.startsWith('idlix_')) {
+        initialProv = 'idlix';
       } else if (sId.startsWith('dramachi_') || sId.contains('::')) {
         initialProv = 'dramachi';
       } else if (sId.startsWith('/') || sId.contains('-movie-') || sId.contains('-series-')) {
@@ -724,6 +731,25 @@ class _DetailScreenState extends State<DetailScreen> {
       return;
     }
 
+    if (_isIdlix) {
+      try {
+        await _loadCustomProvider(
+          provider: 'idlix',
+          label: 'Idlix (Indo Sub)',
+          sId: widget.subjectId,
+        );
+        setState(() {
+          _isLoadingDetails = false;
+        });
+      } catch (e) {
+        setState(() {
+          _errorMessage = "Gagal memuat detail Idlix: $e";
+          _isLoadingDetails = false;
+        });
+      }
+      return;
+    }
+
     try {
       final effectiveSubjectId = _selectedSubjectId.isNotEmpty
           ? _selectedSubjectId
@@ -1084,6 +1110,7 @@ class _DetailScreenState extends State<DetailScreen> {
         _dracinsiApi.search(title).catchError((_) => <Map<String, dynamic>>[]),
         _drakorkitaApi.search(title).catchError((_) => <Map<String, dynamic>>[]),
         _sorastreamApi.search(title).catchError((_) => <Map<String, dynamic>>[]),
+        _idlixApi.search(title).catchError((_) => <Map<String, dynamic>>[]),
       ]);
 
       final mbRes = searchResults[0] as Map<String, dynamic>;
@@ -1101,6 +1128,7 @@ class _DetailScreenState extends State<DetailScreen> {
       final dracinRes = searchResults[12] as List<Map<String, dynamic>>;
       final dkRes = searchResults[13] as List<Map<String, dynamic>>;
       final soraRes = searchResults[14] as List<Map<String, dynamic>>;
+      final idlixRes = searchResults[15] as List<Map<String, dynamic>>;
 
       final List<Map<String, dynamic>> foundSources = [];
 
@@ -1326,6 +1354,21 @@ class _DetailScreenState extends State<DetailScreen> {
         }
       }
 
+      // 16. Check Idlix (Indo Sub)
+      if (idlixRes.isNotEmpty) {
+        final bestIdlix = idlixRes.first;
+        final subId = (bestIdlix['subjectId'] ?? bestIdlix['id'] ?? '').toString();
+        if (subId.isNotEmpty) {
+          foundSources.add({
+            'provider': 'idlix',
+            'label': 'Idlix (Indo Sub)',
+            'badge': 'Idlix',
+            'subjectId': subId,
+            'item': bestIdlix,
+          });
+        }
+      }
+
       if (!mounted) return;
 
       if (foundSources.isEmpty) {
@@ -1420,6 +1463,13 @@ class _DetailScreenState extends State<DetailScreen> {
       await _loadCustomProvider(
         provider: 'sorastream',
         label: 'SoraStream (Multi-Server)',
+        sId: sId,
+        item: item,
+      );
+    } else if (prov == 'idlix') {
+      await _loadCustomProvider(
+        provider: 'idlix',
+        label: 'Idlix (Indo Sub)',
         sId: sId,
         item: item,
       );
@@ -2681,14 +2731,14 @@ class _DetailScreenState extends State<DetailScreen> {
       return;
     }
 
-    if (_isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream) {
+    if (_isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream || _isIdlix) {
       try {
         final res = await _mediaProvider.getResources(
           subjectId: _selectedSubjectId,
           se: _isTvShow ? _selectedSeasonNumber : 0,
           ep: _isTvShow ? _selectedEpisodeNumber : 0,
         );
-        final list = (res['list'] as List? ?? []);
+        final list = (res['list'] as List? ?? res['streams'] as List? ?? []);
         if (mounted) {
           setState(() {
             _streams = list;
@@ -2870,7 +2920,7 @@ class _DetailScreenState extends State<DetailScreen> {
       }
     }
 
-    if (_isKissKh || _isDramacool || _isHdrezka || _isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream) {
+    if (_isKissKh || _isDramacool || _isHdrezka || _isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream || _isIdlix) {
       if (_streams.isNotEmpty) {
         final stream = _streams.first;
         final captions = (stream['captions'] as List<dynamic>?) ?? const [];
@@ -3309,7 +3359,7 @@ class _DetailScreenState extends State<DetailScreen> {
       }
     }
 
-    if (_isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream) {
+    if (_isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream || _isIdlix) {
       try {
         final res = await _mediaProvider.getResources(
           subjectId: _selectedSubjectId,
@@ -3936,7 +3986,7 @@ class _DetailScreenState extends State<DetailScreen> {
       return;
     }
 
-    if (_isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream) {
+    if (_isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream || _isIdlix) {
       _showCompactLoadingDialog(
         AppLanguageService.tr(
           en: "Loading stream...",
@@ -4512,7 +4562,7 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   void _playStream(Map<String, dynamic> stream) async {
-    if (_isAllMovieland || _isKissKh || _isDramacool || _isHdrezka || _isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream) {
+    if (_isAllMovieland || _isKissKh || _isDramacool || _isHdrezka || _isPusatFilm || _isJuraganFilm || _isSamehadaku || _isOtakudesu || _isAnichin || _isDracinSi || _isDrakorKita || _isSoraStream || _isIdlix) {
       final String streamUrl = (stream['resourceLink'] ?? stream['url'] ?? '').toString();
       if (streamUrl.isEmpty) {
         if (mounted) {

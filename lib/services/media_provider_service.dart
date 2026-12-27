@@ -9,6 +9,7 @@ import 'anichin_api_service.dart';
 import 'dracinsi_api_service.dart';
 import 'drakorkita_api_service.dart';
 import 'sorastream_api_service.dart';
+import 'idlix_api_service.dart';
 import 'app_source_service.dart';
 
 export 'moviebox_api_service.dart' show RateLimitException, NetworkConnectionException, NoStreamAvailableException, ApiException;
@@ -25,6 +26,7 @@ class MediaProviderService {
   final DracinSiApiService _dracinsi = DracinSiApiService();
   final DrakorkitaApiService _drakorkita = DrakorkitaApiService();
   final SorastreamApiService _sorastream = SorastreamApiService();
+  final IdlixApiService _idlix = IdlixApiService();
 
   bool get isMovieBox => AppSourceService.isMovieBox;
   bool get isFourKHdHub => AppSourceService.isFourKHdHub;
@@ -37,6 +39,7 @@ class MediaProviderService {
   bool get isDracinSi => AppSourceService.isDracinSi;
   bool get isDrakorKita => AppSourceService.isDrakorKita;
   bool get isSoraStream => AppSourceService.isSoraStream;
+  bool get isIdlix => AppSourceService.isIdlix;
 
   /// Get Homepage items
   Future<Map<String, dynamic>> getHomepage({int page = 1, int tabId = 0}) async {
@@ -69,6 +72,9 @@ class MediaProviderService {
     }
     if (AppSourceService.isSoraStream) {
       return _sorastream.getHomepage(page: page);
+    }
+    if (AppSourceService.isIdlix) {
+      return _idlix.getHomepage(page: page);
     }
     return _movieBox.getHomepage(page: page, tabId: tabId);
   }
@@ -119,6 +125,10 @@ class MediaProviderService {
       final list = await _sorastream.search(query, page: page);
       return {'code': 0, 'list': list, 'items': list, 'data': {'list': list}};
     }
+    if (AppSourceService.isIdlix) {
+      final list = await _idlix.search(query, page: page);
+      return {'code': 0, 'list': list, 'items': list, 'data': {'list': list}};
+    }
     return _movieBox.search(
       query: query,
       page: page,
@@ -159,6 +169,9 @@ class MediaProviderService {
     if (AppSourceService.isSoraStream || subjectId.startsWith('sorastream_')) {
       return _sorastream.getDetails(subjectId: subjectId);
     }
+    if (AppSourceService.isIdlix || subjectId.startsWith('idlix_')) {
+      return _idlix.getDetails(subjectId: subjectId);
+    }
     return _movieBox.getDetails(subjectId: subjectId);
   }
 
@@ -195,6 +208,9 @@ class MediaProviderService {
     }
     if (AppSourceService.isSoraStream || subjectId.startsWith('sorastream_')) {
       return _sorastream.getSeasonInfo(subjectId: subjectId);
+    }
+    if (AppSourceService.isIdlix || subjectId.startsWith('idlix_')) {
+      return _idlix.getSeasonInfo(subjectId: subjectId);
     }
     return _movieBox.getSeasonInfo(subjectId: subjectId);
   }
@@ -235,6 +251,9 @@ class MediaProviderService {
     }
     if (AppSourceService.isSoraStream || subjectId.startsWith('sorastream_')) {
       return _sorastream.getResources(subjectId: subjectId, se: se, ep: ep);
+    }
+    if (AppSourceService.isIdlix || subjectId.startsWith('idlix_')) {
+      return _idlix.getResources(subjectId: subjectId, se: se, ep: ep);
     }
     return _movieBox.getResources(
       subjectId: subjectId,
@@ -280,6 +299,7 @@ class MediaProviderService {
         AppSourceService.isDracinSi ||
         AppSourceService.isDrakorKita ||
         AppSourceService.isSoraStream ||
+        AppSourceService.isIdlix ||
         subjectId.startsWith('pusatfilm_') ||
         subjectId.startsWith('juraganfilm_') ||
         subjectId.startsWith('samehadaku_') ||
@@ -288,6 +308,7 @@ class MediaProviderService {
         subjectId.startsWith('dracinsi_') ||
         subjectId.startsWith('drakorkita_') ||
         subjectId.startsWith('sorastream_') ||
+        subjectId.startsWith('idlix_') ||
         subjectId.startsWith('4khdhub_') ||
         subjectId.startsWith('dramachi_');
 

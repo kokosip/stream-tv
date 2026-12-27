@@ -229,6 +229,16 @@ class _PlayerScreenState extends State<PlayerScreen> {
     return false;
   }
 
+  bool get _isIdlix {
+    final prov = widget.provider.toLowerCase();
+    if (prov == 'idlix') return true;
+    final curProv = (_currentStream?['provider'] ?? widget.currentStream?['provider'] ?? '').toString().toLowerCase();
+    if (curProv == 'idlix') return true;
+    final url = (_currentStream?['url'] ?? widget.streamUrl).toString().toLowerCase();
+    if (url.contains('idlix') || url.contains('jeniusplay') || url.contains('dutafilm')) return true;
+    return false;
+  }
+
   bool get _hasInternalSubtitles =>
       _is4kHub ||
       _player.state.tracks.subtitle.any((t) => t.id != 'no' && t.id != 'auto');
@@ -312,6 +322,19 @@ class _PlayerScreenState extends State<PlayerScreen> {
         basePfHeaders.addAll(rawMap.map((k, v) => MapEntry(k.toString(), v.toString())));
       }
       return basePfHeaders;
+    }
+
+    if (_isIdlix) {
+      final Map<String, String> baseIdlixHeaders = {
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Referer': 'https://z2.idlixku.com/',
+      };
+      if (stream != null && stream['headers'] is Map) {
+        final rawMap = stream['headers'] as Map;
+        baseIdlixHeaders.addAll(rawMap.map((k, v) => MapEntry(k.toString(), v.toString())));
+      }
+      return baseIdlixHeaders;
     }
 
     if (stream == null) return null;
