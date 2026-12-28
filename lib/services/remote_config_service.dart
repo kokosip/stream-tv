@@ -42,7 +42,13 @@ class RemoteConfigService {
   static const String _prefSubdlApiKey = 'rc_local_subdl_api_key';
 
   // Hardcoded default fallbacks
-  static const String defaultFourKHdHubBaseUrl = 'https://4khdhub.one/';
+  static const List<String> defaultFourKHdHubHostPool = [
+    'https://4khdhub.lol/',
+    'https://4khdhub.fans/',
+    'https://4khdhub.dad/',
+    'https://4khdhub.one/',
+  ];
+  static const String defaultFourKHdHubBaseUrl = 'https://4khdhub.lol/';
   static const String defaultIdlixBaseUrl = 'https://z2.idlixku.com/';
   static const String defaultPusatfilmBaseUrl = 'https://v5.pusatfilm21info.com/';
   static const String defaultJuraganfilmBaseUrl = 'https://tv50.juragan.film/';

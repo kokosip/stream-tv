@@ -13,7 +13,7 @@ void main() {
       final config = RemoteConfigService.instance;
       expect(config.isInitialized, isFalse);
 
-      expect(config.fourKHdHubBaseUrl, equals('https://4khdhub.one/'));
+      expect(config.fourKHdHubBaseUrl, equals('https://4khdhub.lol/'));
       expect(config.dramachiBaseUrl, equals('https://api.nodeobjects.com/'));
       expect(config.dramachiImageCdn, equals('https://static.nodeobjects.com/thumbnail/'));
       expect(config.movieboxStreamReferer, equals('https://sportslive.wine'));

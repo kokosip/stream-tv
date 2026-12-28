@@ -79,6 +79,12 @@ class MovieBoxApiService {
   static const String SECRET_KEY_DEFAULT = "76iRl07s0xSN9jqmEWAt79EBJZulIQIsV64FZr2O";
   static const String SECRET_KEY_ALT = "Xqn2nnO41/L92o1iuXhSLHTbXvY4Z5ZZ62m8mSLA";
 
+  // MovieBox-TUI v0.1.29+: Official APK certificate stamp for X-Client-Build header
+  static const String STOCK_CERT_SHA256 =
+      "03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410";
+  static const String BUILD_TAG_SALT = "oneroom";
+  static const String DEFAULT_VIEWER_ADDRESS = "0.0.0.0:443";
+
   static const String _sessionTokenKey = 'moviebox_session_token';
   static const String _sessionExpKey = 'moviebox_session_exp';
   static const String _sessionUidKey = 'moviebox_session_uid';
@@ -89,6 +95,10 @@ class MovieBoxApiService {
 
   // Active base host which we rotate on failure
   String _activeBase = RemoteConfigService.instance.movieboxHostPool.first;
+
+  // MovieBox-TUI v0.1.32: Try stock requests first, fall back to withheld
+  // cloudfront-viewer-address (0.0.0.0:443) on HTTP 403, and remember per client.
+  bool _preferWithheldViewer = false;
 
   String? get _runtimeToken => _globalRuntimeToken;
   set _runtimeToken(String? val) => _globalRuntimeToken = val;
@@ -180,7 +190,7 @@ class MovieBoxApiService {
     try {
       final payload = jsonDecode(xUser);
       final token = payload['token']?.toString() ?? "";
-      if (token.isNotEmpty) {
+      if (token.isNotEmpty && token != _runtimeToken) {
         _runtimeToken = token;
         savePersistedSession(token, uid: payload['uid']?.toString() ?? payload['userId']?.toString());
         print("ABSORBED DART RUNTIME TOKEN: $_runtimeToken");
@@ -278,6 +288,45 @@ class MovieBoxApiService {
     return "$tsStr,$hash";
   }
 
+  /// MovieBox-TUI v0.1.32: Returns viewer address attempts order.
+  /// Tries stock (null) first unless withheld fallback previously succeeded.
+  static List<String?> viewerAddressAttempts(bool preferWithheld) {
+    return preferWithheld
+        ? const [DEFAULT_VIEWER_ADDRESS, null]
+        : const [null, DEFAULT_VIEWER_ADDRESS];
+  }
+
+  /// MovieBox-TUI v0.1.29: Builds the stamp portion of X-Client-Build.
+  static String buildTagStamp(int tsMs, int randPart) {
+    final sec = tsMs ~/ 1000;
+    final ms = (tsMs % 1000).toString().padLeft(3, '0');
+    return "${sec}${ms}000$randPart";
+  }
+
+  /// MovieBox-TUI v0.1.29: Builds the full X-Client-Build tag for a certificate SHA-256 hex digest.
+  static String buildTagForCert(int tsMs, int randPart, String certSha256Hex) {
+    final stamp = buildTagStamp(tsMs, randPart);
+    final hash = _md5Hex("$certSha256Hex$BUILD_TAG_SALT$stamp");
+    return "$stamp.$hash";
+  }
+
+  /// MovieBox-TUI v0.1.29: Generates a fresh X-Client-Build tag for the stock APK cert.
+  static String generateXClientBuild(int tsMs) {
+    return buildTagForCert(tsMs, _rng.nextInt(1000), STOCK_CERT_SHA256);
+  }
+
+  /// MovieBox-TUI v0.1.29: Inserts or replaces X-Client-Build inside x-client-info JSON.
+  static String clientInfoWithBuildTag(String clientInfo, String tag) {
+    try {
+      final decoded = jsonDecode(clientInfo);
+      if (decoded is Map<String, dynamic>) {
+        decoded['X-Client-Build'] = tag;
+        return jsonEncode(decoded);
+      }
+    } catch (_) {}
+    return clientInfo;
+  }
+
   /// Helper to sort query parameters key-alphabetically without encoding values
   static String _sortedQueryString(String url) {
     final uri = Uri.parse(url);
@@ -369,6 +418,7 @@ class MovieBoxApiService {
     String contentType = "application/json",
     String? body,
     String? authToken,
+    String? viewerAddress,
   }) {
     final ts = DateTime.now().millisecondsSinceEpoch;
     final clientToken = _generateXClientToken(ts);
@@ -380,6 +430,8 @@ class MovieBoxApiService {
       body: body,
       timestampMs: ts,
     );
+    final buildTag = generateXClientBuild(ts);
+    final taggedClientInfo = clientInfoWithBuildTag(_clientInfo, buildTag);
 
     final Map<String, String> headers = {
       "User-Agent": _userAgent,
@@ -388,8 +440,9 @@ class MovieBoxApiService {
       "Connection": "keep-alive",
       "X-Client-Token": clientToken,
       "x-tr-signature": signature,
-      "X-Client-Info": _clientInfo,
-      "x-client-info": _clientInfo,
+      "x-client-build": buildTag,
+      "X-Client-Info": taggedClientInfo,
+      "x-client-info": taggedClientInfo,
       "X-Client-Status": "0",
       "x-client-status": "0",
       "x-forwarded-for": _spoofedIp,
@@ -403,12 +456,32 @@ class MovieBoxApiService {
       "X-Country": "US",
     };
 
+    if (viewerAddress != null) {
+      headers["cloudfront-viewer-address"] = viewerAddress;
+    }
+
     if (authToken != null) {
       headers["Authorization"] = "Bearer $authToken";
     }
 
     return headers;
   }
+
+  /// Public helper for unit tests verifying signed headers.
+  Map<String, String> buildSignedHeadersForTest({
+    required String method,
+    required String url,
+    String? body,
+    String? authToken,
+    String? viewerAddress,
+  }) =>
+      _buildSignedHeaders(
+        method: method,
+        url: url,
+        body: body,
+        authToken: authToken,
+        viewerAddress: viewerAddress,
+      );
 
   Future<void> _ensureToken() async {
     if (_runtimeToken != null) return;
@@ -459,7 +532,7 @@ class MovieBoxApiService {
     return _tokenFetchFuture;
   }
 
-  /// Generic request handler with pool fallback
+  /// Generic request handler with pool fallback and sticky withheld viewer-address fallback
   Future<Map<String, dynamic>> _request(
     String method,
     String pathAndQuery, {
@@ -471,15 +544,70 @@ class MovieBoxApiService {
       await _ensureToken();
     }
 
+    final attempts = viewerAddressAttempts(_preferWithheldViewer);
+    ApiException? last403;
+
+    for (final viewerAddress in attempts) {
+      try {
+        final result = await _requestHosts(
+          method,
+          pathAndQuery,
+          body: body,
+          isAuthExempt: isAuthExempt,
+          isRetryAfterRefresh: isRetryAfterRefresh,
+          viewerAddress: viewerAddress,
+        );
+        final usedWithheld = viewerAddress != null;
+        if (usedWithheld != _preferWithheldViewer) {
+          _preferWithheldViewer = usedWithheld;
+        }
+        return result;
+      } on ApiException catch (e) {
+        if (e.statusCode == 403) {
+          last403 = e;
+          continue;
+        }
+        rethrow;
+      }
+    }
+
+    // Both viewer address strategies returned 403; refresh token once if not auth-exempt.
+    if (!isAuthExempt && _runtimeToken != null) {
+      _runtimeToken = null;
+      await clearPersistedSession();
+      await _ensureToken();
+      if (_runtimeToken != null) {
+        return _requestHosts(
+          method,
+          pathAndQuery,
+          body: body,
+          isAuthExempt: true,
+          isRetryAfterRefresh: isRetryAfterRefresh,
+          viewerAddress: _preferWithheldViewer ? DEFAULT_VIEWER_ADDRESS : null,
+        );
+      }
+    }
+
+    throw last403 ?? ApiException("Akses ditolak (HTTP 403)", statusCode: 403);
+  }
+
+  Future<Map<String, dynamic>> _requestHosts(
+    String method,
+    String pathAndQuery, {
+    Map<String, dynamic>? body,
+    required bool isAuthExempt,
+    bool isRetryAfterRefresh = false,
+    String? viewerAddress,
+  }) async {
     Object? lastError;
-    
+
     // Order hosts starting with the active base
     final pool = hostPool;
     final orderedHosts = [
       _activeBase,
       ...pool.where((element) => element != _activeBase)
     ];
- 
+
     for (final base in orderedHosts) {
       final url = "$base$pathAndQuery";
       final bodyStr = body != null ? jsonEncode(body) : null;
@@ -490,6 +618,7 @@ class MovieBoxApiService {
         contentType: contentType,
         body: bodyStr,
         authToken: _runtimeToken,
+        viewerAddress: viewerAddress,
       );
 
       try {
@@ -511,7 +640,7 @@ class MovieBoxApiService {
         if (response.statusCode == 200) {
           final resData = jsonDecode(response.body);
           _activeBase = base; // Lock in successful base
-          
+
           if (resData is Map && resData.containsKey("data")) {
             return Map<String, dynamic>.from(resData["data"]);
           }
@@ -524,13 +653,14 @@ class MovieBoxApiService {
           }
           print("Rate limited (429) on $url. Waiting ${retryAfterSec}s before retrying...");
           await Future.delayed(Duration(seconds: retryAfterSec));
-          
+
           final retryHeaders = _buildSignedHeaders(
             method: method,
             url: url,
             contentType: contentType,
             body: bodyStr,
             authToken: _runtimeToken,
+            viewerAddress: viewerAddress,
           );
           final http.Response retryResponse;
           if (method == "GET") {
@@ -560,8 +690,14 @@ class MovieBoxApiService {
             );
             continue;
           }
+        } else if (response.statusCode == 403) {
+          // Let caller try withheld cloudfront-viewer-address fallback before invalidating session.
+          throw ApiException(
+            "Server mengembalikan kode 403 untuk $url",
+            statusCode: 403,
+          );
         } else {
-          if (response.statusCode == 401 || response.statusCode == 403 || response.statusCode == 441) {
+          if (response.statusCode == 401 || response.statusCode == 441) {
             _runtimeToken = null; // Clear token to force refresh
             clearPersistedSession();
             if (!isAuthExempt) {
@@ -574,6 +710,7 @@ class MovieBoxApiService {
                   contentType: contentType,
                   body: bodyStr,
                   authToken: _runtimeToken,
+                  viewerAddress: viewerAddress,
                 );
                 final http.Response retryResponse;
                 if (method == "GET") {
@@ -612,6 +749,9 @@ class MovieBoxApiService {
           );
         }
       } catch (e) {
+        if (e is ApiException && e.statusCode == 403) {
+          rethrow;
+        }
         if (e is RateLimitException || e is ApiException) {
           lastError = e;
         } else {
@@ -630,11 +770,13 @@ class MovieBoxApiService {
         final newPool = hostPool;
         if (newPool.isNotEmpty) {
           _activeBase = newPool.first;
-          return _request(
+          return _requestHosts(
             method,
             pathAndQuery,
             body: body,
+            isAuthExempt: isAuthExempt,
             isRetryAfterRefresh: true,
+            viewerAddress: viewerAddress,
           );
         }
       }
@@ -793,6 +935,102 @@ class MovieBoxApiService {
     }
 
     return title.trim();
+  }
+
+  /// MovieBox-TUI v0.1.28: Reads resolution from a source page link such as
+  /// `.../Inception-480P-h265` or `.../movie_1080P-.html/season-0`.
+  static int? resolutionFromSourceLink(String source) {
+    if (source.isEmpty) return null;
+    final match = RegExp(r'[-_](\d{3,4})[pP](?=[-_./?#]|$)').firstMatch(source);
+    if (match == null) return null;
+    return int.tryParse(match.group(1)!);
+  }
+
+  /// MovieBox-TUI v0.1.28: Parses signed CDN files listed under
+  /// `resourceDetectors` in subject details, which still point at real media
+  /// while `play-info` and `resource` may only return the upgrade placeholder clip.
+  static List<Map<String, dynamic>> extractDetectorReleases({
+    required Map<String, dynamic> details,
+    int se = 0,
+    int ep = 0,
+    required String userAgent,
+  }) {
+    final data = details['data'] is Map
+        ? Map<String, dynamic>.from(details['data'] as Map)
+        : details;
+    final detectors = data['resourceDetectors'];
+    if (detectors is! List || detectors.isEmpty) return [];
+
+    final title = (data['title'] ?? 'MovieBox Stream').toString();
+    final List<Map<String, dynamic>> items = [];
+
+    for (final detector in detectors) {
+      if (detector is! Map) continue;
+      final resList = detector['resolutionList'];
+      if (resList is List && resList.isNotEmpty) {
+        for (final entry in resList) {
+          if (entry is Map) {
+            items.add(Map<String, dynamic>.from(entry));
+          }
+        }
+        continue;
+      }
+
+      // Single-file detector without a resolutionList.
+      final downloadUrl = detector['downloadUrl']?.toString() ?? '';
+      if (downloadUrl.isEmpty) continue;
+      final source = detector['resourceLink']?.toString() ?? '';
+      final item = <String, dynamic>{
+        'title': title,
+        'resourceLink': downloadUrl,
+        'se': 0,
+        'ep': 0,
+      };
+      if (detector['firstSize'] != null) item['size'] = detector['firstSize'];
+      if (detector['codecName'] != null) item['codecName'] = detector['codecName'];
+      if (detector['resourceId'] != null) item['resourceId'] = detector['resourceId'];
+      if (detector['uploadBy'] != null) item['uploadBy'] = detector['uploadBy'];
+      final resFromSource = resolutionFromSourceLink(source);
+      if (resFromSource != null) {
+        item['resolution'] = resFromSource;
+      }
+      items.add(item);
+    }
+
+    final headers = directMp4Headers(userAgent: userAgent);
+    final List<Map<String, dynamic>> releases = [];
+
+    for (final item in items) {
+      final itemSe = int.tryParse(item['se']?.toString() ?? '') ?? 0;
+      final itemEp = int.tryParse(item['ep']?.toString() ?? '') ?? 0;
+      if (itemSe != se || itemEp != ep) continue;
+
+      final link = (item['resourceLink'] ?? item['resource_link'] ?? item['url'] ?? '').toString().trim();
+      if (link.isEmpty || isDeprecationNoticeUrl(link)) continue;
+      final uri = Uri.tryParse(link);
+      if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) continue;
+
+      final release = Map<String, dynamic>.from(item);
+      release['resourceLink'] = link;
+      release['resource_link'] = link;
+      release['url'] = link;
+      release['direct_file'] = true;
+      release['directFile'] = true;
+      release['format'] = 'MP4';
+      release['signCookie'] = '';
+      release['headers'] = headers;
+      release['httpHeaders'] = headers;
+
+      final resVal = int.tryParse(release['resolution']?.toString() ?? '') ?? 0;
+      final codec = (release['codecName'] ?? release['codec_name'] ?? 'hevc').toString();
+      release['fileName'] ??= resVal > 0
+          ? "${cleanMovieBoxTitle(title)} ${resVal}p $codec"
+          : cleanMovieBoxTitle(title);
+
+      releases.add(release);
+    }
+
+    return releases;
   }
 
   /// MovieBox-TUI v0.1.27: Recovers a direct MP4 stream from resource-position/v2 payload when encountering a deprecation notice URL.
@@ -1085,6 +1323,49 @@ class MovieBoxApiService {
     );
   }
 
+  /// MovieBox-TUI v0.1.31 (f7d6400): Checks whether a release carries a Cookie header.
+  static bool hasCookieHeader(Map<String, dynamic> release) {
+    final headers = release['headers'] ?? release['httpHeaders'];
+    if (headers is Map) {
+      for (final entry in headers.entries) {
+        if (entry.key.toString().toLowerCase() == 'cookie' &&
+            entry.value.toString().trim().isNotEmpty) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// MovieBox-TUI v0.1.31 (f7d6400): Deduplicates releases by base URL + resolution,
+  /// ensuring entries with signed Cookie headers always replace cookieless duplicates.
+  static void pushUniqueRelease(
+    List<Map<String, dynamic>> releases,
+    Set<String> seenKeys,
+    Map<String, dynamic> rel,
+  ) {
+    final link = (rel['resourceLink'] ?? rel['resource_link'] ?? rel['url'] ?? '').toString();
+    final base = link.split('?').first.trim();
+    final res = rel['resolution']?.toString() ?? '';
+    final dedupKey = "${base}_$res";
+    if (base.isNotEmpty && !seenKeys.add(dedupKey)) {
+      if (hasCookieHeader(rel)) {
+        final existingIdx = releases.indexWhere((r) {
+          if (hasCookieHeader(r)) return false;
+          final rLink = (r['resourceLink'] ?? r['resource_link'] ?? r['url'] ?? '').toString();
+          final rBase = rLink.split('?').first.trim();
+          final rRes = r['resolution']?.toString() ?? '';
+          return rBase == base && rRes == res;
+        });
+        if (existingIdx != -1) {
+          releases[existingIdx] = rel;
+        }
+      }
+      return;
+    }
+    releases.add(rel);
+  }
+
   /// Get Streaming video resources (MPEG-DASH / MP4 files)
   /// Prioritizes play-info/v2 DASH streams, decodes CloudFront signed policy,
   /// attaches authentication headers, links resourceId for captions,
@@ -1095,9 +1376,16 @@ class MovieBoxApiService {
     int ep = 0,
     int resolution = 1080,
   }) async {
-    // 1. Fetch play-info/v2 and exact episode resource/v2 in parallel (MovieBox-TUI v0.1.27)
-    final playInfoFuture = getPlayInfo(subjectId: subjectId, se: se, ep: ep)
+    // 1. Fetch subject details (for resourceDetectors), play-info/v2, and exact
+    // episode resource/v2 in parallel (MovieBox-TUI v0.1.27 / v0.1.28).
+    Object? playInfoError;
+    final detailsFuture = getDetails(subjectId: subjectId)
         .catchError((_) => <String, dynamic>{});
+    final playInfoFuture = getPlayInfo(subjectId: subjectId, se: se, ep: ep)
+        .catchError((e) {
+      playInfoError = e;
+      return <String, dynamic>{};
+    });
     final episodeResourceFuture = getEpisodeResources(
       subjectId: subjectId,
       se: se,
@@ -1105,9 +1393,23 @@ class MovieBoxApiService {
       resolution: 0,
     ).catchError((_) => <String, dynamic>{});
 
-    final results = await Future.wait([playInfoFuture, episodeResourceFuture]);
-    final playInfo = results[0];
-    var rawRes = results[1];
+    final results = await Future.wait([
+      detailsFuture,
+      playInfoFuture,
+      episodeResourceFuture,
+    ]);
+    final details = results[0];
+    final playInfo = results[1];
+    var rawRes = results[2];
+
+    final detectorReleases = extractDetectorReleases(
+      details: details,
+      se: se,
+      ep: ep,
+      userAgent: _userAgent,
+    );
+
+    int placeholderCount = 0;
 
     var rawList = (rawRes['list'] ?? (rawRes['data'] is Map ? rawRes['data']['list'] : null) ?? []) as List<dynamic>;
 
@@ -1168,12 +1470,20 @@ class MovieBoxApiService {
             );
             if (recovered != null) {
               playableUrl = (recovered['resourceLink'] ?? recovered['url'])?.toString();
+            } else {
+              placeholderCount++;
             }
+          } else {
+            placeholderCount++;
           }
         } else if (streamUrl.startsWith('http')) {
           final isStreamMpd = streamUrl.toLowerCase().contains('.mpd');
           final isStreamDashFormat = (st['format'] ?? '').toString().toUpperCase() == 'DASH';
-          if ((isStreamMpd || isStreamDashFormat) && !isValidDashPath(streamUrl)) {
+          final lowerUrl = streamUrl.toLowerCase();
+          final isPreviewDash = (isStreamMpd || isStreamDashFormat) &&
+              lowerUrl.contains('/preview/') &&
+              !lowerUrl.contains('/hls/');
+          if ((isStreamMpd || isStreamDashFormat) && !isValidDashPath(streamUrl) && !isPreviewDash) {
             // Drop unhosted /hls/ DASH manifests to prevent HTTP 404
             playableUrl = null;
           } else {
@@ -1184,8 +1494,10 @@ class MovieBoxApiService {
 
       if (playableUrl == null) continue;
 
-      final isDash = (playableUrl.endsWith('.mpd') && isValidDashPath(playableUrl)) ||
-          ((st['format'] ?? '').toString().toUpperCase() == 'DASH' && isValidDashPath(playableUrl));
+      final isPreview = playableUrl.toLowerCase().contains('/preview/');
+      final isDash = ((playableUrl.endsWith('.mpd') ||
+                  (st['format'] ?? '').toString().toUpperCase() == 'DASH') &&
+              (isValidDashPath(playableUrl) || (isPreview && !playableUrl.toLowerCase().contains('/hls/'))));
       final resStr = (st['resolutions'] ?? playData['displayResolutions'] ?? '1080,720,480').toString();
       final resList = resStr
           .split(',')
@@ -1219,6 +1531,10 @@ class MovieBoxApiService {
 
       final highestRes = resList.isNotEmpty ? resList.first : 1080;
       final rawSize = int.tryParse(st['size']?.toString() ?? '0') ?? 0;
+      final rawDurSec = int.tryParse(st['duration']?.toString() ?? '0') ?? 0;
+      final previewSuffix = isPreview
+          ? (rawDurSec >= 60 ? " [Preview ${rawDurSec ~/ 60}m]" : " [Preview]")
+          : "";
 
       if (isDash && resList.length > 1) {
         for (final r in resList) {
@@ -1239,13 +1555,14 @@ class MovieBoxApiService {
             'codec_name': codec,
             'format': 'DASH',
             'size': scaledSize,
-            'fileName': se > 0 && ep > 0
+            'fileName': (se > 0 && ep > 0
                 ? "$title S${se.toString().padLeft(2, '0')}E${ep.toString().padLeft(2, '0')} ${r}p $codec"
-                : "$title ${r}p $codec",
+                : "$title ${r}p $codec") + previewSuffix,
             'headers': headers,
             'signCookie': signCookie,
             'se': se,
             'ep': ep,
+            if (isPreview) 'isPreview': true,
           });
         }
       } else {
@@ -1259,33 +1576,32 @@ class MovieBoxApiService {
           'codec_name': codec,
           'format': isDash ? 'DASH' : 'MP4',
           'size': rawSize,
-          'fileName': se > 0 && ep > 0
+          'fileName': (se > 0 && ep > 0
               ? "$title S${se.toString().padLeft(2, '0')}E${ep.toString().padLeft(2, '0')} ${maxRes}p $codec"
-              : "$title ${maxRes}p $codec",
+              : "$title ${maxRes}p $codec") + previewSuffix,
           'headers': headers,
           'signCookie': isDash ? signCookie : '',
           'se': se,
           'ep': ep,
+          if (isPreview) 'isPreview': true,
           if (!isDash) 'direct_file': true,
           if (!isDash) 'directFile': true,
         });
       }
     }
 
-    // MovieBox-TUI v0.1.24 / v0.1.27: Concurrently merge play-info/v2 DASH streams and
-    // high-bitrate direct server files, recover upgrade notice clips via resource-position/v2,
-    // strip DASH Referer from direct MP4s, deduplicate links, and sort numerically by resolution & size.
+    // MovieBox-TUI v0.1.31 (f7d6400): Process play-info BEFORE detector and
+    // resource entries so signed Edge-Cache-Cookie headers aren't dropped on
+    // duplicate URLs.
     final Set<String> seenBaseUrls = {};
     final List<Map<String, dynamic>> combinedReleases = [];
 
     for (final st in adaptedStreams) {
-      final link = (st['resourceLink'] ?? st['resource_link'] ?? st['url'] ?? '').toString();
-      final base = link.split('?').first.trim();
-      final res = st['resolution']?.toString() ?? '';
-      if (base.isNotEmpty) {
-        seenBaseUrls.add("${base}_$res");
-      }
-      combinedReleases.add(st);
+      pushUniqueRelease(combinedReleases, seenBaseUrls, st);
+    }
+
+    for (final st in detectorReleases) {
+      pushUniqueRelease(combinedReleases, seenBaseUrls, st);
     }
 
     for (var rawMap in filterEpisodeResources(rawList, se: se, ep: ep)) {
@@ -1301,6 +1617,8 @@ class MovieBoxApiService {
         if (recovered != null) {
           rawMap = recovered;
           link = (rawMap['resourceLink'] ?? rawMap['resource_link'] ?? rawMap['url'] ?? '').toString();
+        } else {
+          placeholderCount++;
         }
       }
 
@@ -1336,9 +1654,21 @@ class MovieBoxApiService {
       return sizeB.compareTo(sizeA);
     });
 
+    String message = 'ok';
+    if (combinedReleases.isEmpty) {
+      if (placeholderCount > 0) {
+        message = 'MovieBox is serving a placeholder clip instead of this title';
+        print("MovieBox warning: $message ($placeholderCount placeholder clips skipped)");
+      } else if (playInfoError != null) {
+        message = 'MovieBox play-info failed: $playInfoError';
+        print("MovieBox warning: $message");
+      }
+    }
+
     return {
       'code': 0,
-      'message': 'ok',
+      'message': message,
+      'placeholderCount': placeholderCount,
       'list': combinedReleases,
       'data': {'list': combinedReleases},
     };

@@ -5,12 +5,17 @@ import 'package:http/http.dart' as http;
 import 'remote_config_service.dart';
 
 class FourKHdHubApiService {
+  static const List<String> hostPool = RemoteConfigService.defaultFourKHdHubHostPool;
   static const String DEFAULT_BASE_URL = RemoteConfigService.defaultFourKHdHubBaseUrl;
   static const String BROWSER_UA =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
   final String? _explicitBaseUrl;
-  String get baseUrl => _explicitBaseUrl ?? RemoteConfigService.instance.fourKHdHubBaseUrl;
+  String? _activeHost;
+  String get baseUrl =>
+      _explicitBaseUrl ??
+      _activeHost ??
+      RemoteConfigService.instance.fourKHdHubBaseUrl;
 
   final http.Client _client = http.Client();
 
@@ -23,30 +28,63 @@ class FourKHdHubApiService {
       };
 
   Future<http.Response> _getSafe(Uri uri) async {
-    try {
-      final response = await _client
-          .get(uri, headers: _headers)
-          .timeout(const Duration(seconds: 12));
-      if (response.statusCode >= 400 && response.statusCode != 429) {
-        throw Exception("Server returned HTTP ${response.statusCode}");
-      }
-      return response;
-    } catch (e) {
-      if (_explicitBaseUrl == null) {
-        final refreshed = await RemoteConfigService.instance
-            .refreshConfigOnFailure(reason: '4khdhub_error: $e');
-        if (refreshed) {
-          final newBase = Uri.parse(baseUrl);
-          final newUri = newBase.resolve(uri.path).replace(
-            queryParameters: uri.queryParameters.isNotEmpty ? uri.queryParameters : null,
-          );
-          return await _client
-              .get(newUri, headers: _headers)
-              .timeout(const Duration(seconds: 12));
+    final List<String> candidates = _explicitBaseUrl != null
+        ? [_explicitBaseUrl]
+        : [
+            baseUrl,
+            ...hostPool.where((h) => h != baseUrl),
+          ];
+
+    Object? lastError;
+    for (final host in candidates) {
+      final hostUri = Uri.parse(host);
+      final targetUri = hostUri.resolve(uri.path).replace(
+        queryParameters: uri.queryParameters.isNotEmpty ? uri.queryParameters : null,
+      );
+      try {
+        final response = await _client
+            .get(targetUri, headers: {
+              "User-Agent": BROWSER_UA,
+              "Referer": host,
+            })
+            .timeout(const Duration(seconds: 12));
+        if (response.statusCode >= 400 && response.statusCode != 429) {
+          lastError = Exception("Server returned HTTP ${response.statusCode}");
+          continue;
         }
+        if (_explicitBaseUrl == null) {
+          _activeHost = host;
+        }
+        return response;
+      } catch (e) {
+        lastError = e;
       }
-      rethrow;
     }
+
+    if (_explicitBaseUrl == null) {
+      final refreshed = await RemoteConfigService.instance
+          .refreshConfigOnFailure(reason: '4khdhub_error: $lastError');
+      if (refreshed) {
+        final newBaseStr = RemoteConfigService.instance.fourKHdHubBaseUrl;
+        final newBase = Uri.parse(newBaseStr);
+        final newUri = newBase.resolve(uri.path).replace(
+          queryParameters: uri.queryParameters.isNotEmpty ? uri.queryParameters : null,
+        );
+        final res = await _client
+            .get(newUri, headers: {
+              "User-Agent": BROWSER_UA,
+              "Referer": newBaseStr,
+            })
+            .timeout(const Duration(seconds: 12));
+        _activeHost = newBaseStr;
+        return res;
+      }
+    }
+
+    if (lastError != null) {
+      throw lastError;
+    }
+    throw Exception("All 4KHDHub hosts failed");
   }
 
   /// Clean path to relative subjectId
@@ -585,22 +623,38 @@ class FourKHdHubApiService {
     return null;
   }
 
-  /// Unwrap base64 Watch Online redirector e.g. vdplay.pages.dev/?u=...
-  String? _unwrapWatchOnlineUrl(String raw) {
+  /// Unwrap base64 Watch Online redirector e.g. vdplay.pages.dev/?u=... or hubcloud.*/play4u?u=...
+  static String? unwrapWatchOnlineUrl(String raw) {
     final uri = Uri.tryParse(raw);
-    if (uri == null || !uri.host.contains("pages.dev")) return null;
+    if (uri == null) return null;
+    final host = uri.host.toLowerCase();
+    final isWrapper = host == 'pages.dev' ||
+        host.endsWith('.pages.dev') ||
+        (host.contains('hubcloud.') && uri.path.toLowerCase().contains('/play4u'));
+    if (!isWrapper) return null;
 
     final uParam = uri.queryParameters['u'];
     if (uParam == null || uParam.isEmpty) return null;
 
     try {
-      final decoded = utf8.decode(base64.decode(uParam));
+      var trimmed = uParam.trim().replaceAll(RegExp(r'=+$'), '');
+      final pad = (4 - (trimmed.length % 4)) % 4;
+      if (pad > 0) trimmed += '=' * pad;
+      List<int> decodedBytes;
+      try {
+        decodedBytes = base64.decode(trimmed);
+      } catch (_) {
+        decodedBytes = base64Url.decode(trimmed);
+      }
+      final decoded = utf8.decode(decodedBytes);
       if (decoded.startsWith("https://")) {
         return decoded;
       }
     } catch (_) {}
     return null;
   }
+
+  String? _unwrapWatchOnlineUrl(String raw) => unwrapWatchOnlineUrl(raw);
 
   /// Resolve HubDrive link -> returns HubCloud link candidates
   Future<List<Map<String, String>>> _resolveHubDrive(
@@ -699,7 +753,7 @@ class FourKHdHubApiService {
         continue;
       }
 
-      // Check Watch Online unwrapper
+      // Check Watch Online unwrapper (pages.dev and hubcloud.*/play4u)
       final unwrapped = _unwrapWatchOnlineUrl(href);
       if (unwrapped != null) {
         final validated = _validatePlaybackUrl(unwrapped);
@@ -709,6 +763,11 @@ class FourKHdHubApiService {
             "label": "Watch Online",
           });
         }
+        continue;
+      }
+
+      // Filter UI/noise links (MovieBox-TUI v0.1.32)
+      if (isNoiseResolverLink(href, label)) {
         continue;
       }
 
@@ -849,6 +908,12 @@ class FourKHdHubApiService {
     if (host == "localhost" ||
         host.endsWith(".local") ||
         path.endsWith(".zip") ||
+        path.endsWith(".rar") ||
+        path.endsWith(".7z") ||
+        path.endsWith(".tar") ||
+        path.endsWith(".gz") ||
+        path.endsWith(".apk") ||
+        path.endsWith(".exe") ||
         path.contains("login.php") ||
         path.contains("logout") ||
         host.contains("greenmotors.") ||
@@ -1010,9 +1075,52 @@ class FourKHdHubApiService {
     return validGenres.contains(lower);
   }
 
+  static bool isNoiseResolverLink(String raw, String label) {
+    final uri = Uri.tryParse(raw);
+    if (uri == null) return true;
+    final host = uri.host.replaceAll(RegExp(r'\.+$'), '').toLowerCase();
+    final path = uri.path.toLowerCase();
+    const badExts = [
+      '.css', '.js', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico',
+      '.woff', '.woff2', '.zip', '.rar', '.7z', '.tar', '.gz', '.apk', '.exe',
+    ];
+    if (badExts.any((ext) => path.endsWith(ext))) return true;
+    if (path == '/' || path.isEmpty) return true;
+    final cleanLbl = label.trim().toLowerCase();
+    if (cleanLbl == 'login' ||
+        cleanLbl == 'vpn' ||
+        cleanLbl == 'idm' ||
+        cleanLbl == 'ida' ||
+        cleanLbl.contains('watch tutorial') ||
+        cleanLbl.contains('telegram') ||
+        cleanLbl.contains('tbox')) {
+      return true;
+    }
+    const badHosts = [
+      'fonts.googleapis.com',
+      'use.fontawesome.com',
+      'cdn.jsdelivr.net',
+      'one.one.one.one',
+      'snvhost.com',
+      'tinyurl.com',
+      'gamerxyt.com',
+      'hdhub4u.',
+      't.me',
+    ];
+    return badHosts.any((bad) =>
+        host == bad || host.endsWith('.$bad') || host.startsWith(bad));
+  }
+
   bool _isArchive(String val) {
-    final lower = val.toLowerCase();
-    return lower.endsWith(".zip") || lower.contains("complete season") || lower.contains("season pack");
+    final lower = val.trim().toLowerCase();
+    final pathPart = lower.split(RegExp(r'[?#]')).first;
+    final spaced = lower.replaceAll(RegExp(r'[._-]'), ' ');
+    const archiveExts = [
+      '.zip', '.rar', '.7z', '.tar', '.tar.gz', '.tgz', '.gz', '.iso',
+    ];
+    return archiveExts.any((ext) => pathPart.endsWith(ext)) ||
+        spaced.contains('complete season') ||
+        spaced.contains('season pack');
   }
 
   static String? detectQuality(String text) {
